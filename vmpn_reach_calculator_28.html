@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VMPN Show Launch Reach Calculator</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, sans-serif; background: #fff; color: #111; padding: 32px 28px; }
+  h1 { font-size: 20px; font-weight: 700; margin-bottom: 3px; }
+  .subtitle { font-size: 12px; color: #999; margin-bottom: 24px; }
+  select, input { font-family: inherit; }
+  button { font-family: inherit; }
+</style>
+</head>
+<body>
+<h1>VMPN Show Launch Reach Calculator</h1>
+<p class="subtitle">Vox Media Podcast Network · 2026 Audience Goals · Calibrated against 10 real VMPN launches</p>
+<div id="root"></div>
+<script type="text/babel">
+const { useState } = React;
+
+const BASE_AUDIO = 0;
+const BASE_VIDEO = 0;
+const DEFAULT_GOAL = 50000;
+const PERIOD_LABELS = ["Month 1", "Month 3", "Month 6", "Year 1"];
+
+const TRAJECTORY_OPTIONS = [
+  { label: "Flat (0% growth QoQ)",      qGrowth: 1.00  },
+  { label: "Moderate (5%+ growth QoQ)", qGrowth: 1.05  },
+  { label: "Rapid (10%+ growth QoQ)",   qGrowth: 1.10  },
+];
+
+// Dynamic range: ±half-width centered on calculated value
+// Half-width steps: <50K → ±5K, <150K → ±10K, <300K → ±25K, <500K → ±50K, 500K+ → ±100K
+function getRange(n) {
+  const half = n >= 500000 ? 100000 : n >= 300000 ? 50000 : n >= 150000 ? 25000 : n >= 50000 ? 10000 : n >= 5000 ? 5000 : 2000;
+  const lo = Math.max(0, Math.round(n / 1000) * 1000 - half);
+  const hi = Math.round(n / 1000) * 1000 + half;
+  function fmt(v) {
+    if (v >= 1000000) return (v/1000000).toFixed(1).replace(/\.0$/,"") + "M";
+    if (v >= 1000)    return (v/1000) + "K";
+    return v.toString();
+  }
+  return { min: lo, max: hi, label: fmt(lo) + "–" + fmt(hi) };
+}
+
+function getGrowthCurve(searchIdx, newsMult, netMult) {
+  const aboveKara = searchIdx >= 3; // 2x+ search interest
+  const netFit    = netMult >= 1.1;
+  if (aboveKara && netFit) return [1.0, 1.6, 2.8, 4.2];
+  if (aboveKara || netFit)  return [1.0, 1.45, 2.2, 3.2];
+  return                            [1.0, 1.35, 1.8, 2.5];
+}
+
+const PROMO_OPTIONS = [
+  { value: 0,         label: "None",               defaultConv: 0.002  },
+  { value: 1000000,   label: "Light — ~1M",         defaultConv: 0.002  }, // 0.20%
+  { value: 2000000,   label: "Standard — 2M",       defaultConv: 0.0015 }, // 0.15%
+  { value: 5000000,   label: "Heavy — 5M",          defaultConv: 0.001  }, // 0.10%
+  { value: 10000000,  label: "Major push — 10M",    defaultConv: 0.0007 }, // 0.07%
+];
+const PROMO_CONV_DEFAULT = 0.002; // overridden per-selection
+
+// Audio platform promotion only — renamed
+const PLATFORM_PROMO_OPTIONS = [
+  { label: "None",                                         audio: 0     },
+  { label: "Light promotion",                              audio: 1250  },
+  { label: "Major platform feature (e.g. Apple carousel)", audio: 5000  },
+];
+
+const SEARCH_OPTIONS = [
+  { label: "< 50% of Kara's search interest",         multiplier: 1.00 },
+  { label: "50%+ of Kara's search interest",          multiplier: 1.10 },
+  { label: "~Equal to Kara's search interest",        multiplier: 1.25 },
+  { label: "2x+ Kara's search interest",              multiplier: 1.50 },
+  { label: "4x+ Kara's search interest",              multiplier: 2.00 },
+];
+
+const NEWSINESS_OPTIONS = [
+  { label: "No newsy topics",               multiplier: 0.75 },
+  { label: "Rare newsy topics (standard)",  multiplier: 1.00 },
+  { label: "Frequent newsy topics",         multiplier: 1.10 },
+  { label: "Constant newsy topics",         multiplier: 1.25 },
+];
+
+const NETWORK_FIT_OPTIONS = [
+  { label: "Other — no strong alignment",                              multiplier: 1.00 },
+  { label: "Modest alignment (sports, pop culture, comedy, lifestyle)", multiplier: 1.10 },
+  { label: "Significant alignment (news, tech, business)",             multiplier: 1.20 },
+];
+
+// Guest reach/relevance — now a multiplier
+const GUEST_OPTIONS = [
+  { label: "No guests / low guest relevance and reach",    multiplier: 1.00 },
+  { label: "Moderate guest relevance and reach",           multiplier: 1.10 },
+  { label: "High guest relevance and reach",               multiplier: 1.25 },
+  { label: "Very high guest relevance and reach",          multiplier: 1.50 },
+];
+
+const PRESS_OPTIONS = [
+  { label: "No press coverage",         audio:    0, video:    0 },
+  { label: "Modest press attention",     audio: 1000, video: 1000 },
+  { label: "Moderate press attention",   audio: 2000, video: 2000 },
+  { label: "Significant press attention",audio: 5000, video: 5000 },
+];
+
+const RECENCY_OPTIONS = [
+  { label: "0–3 months ago",        conv: 0.90 },
+  { label: "3–6 months ago",       conv: 0.80 },
+  { label: "6–12 months ago",      conv: 0.60 },
+  { label: "1–2 years ago",        conv: 0.40 },
+  { label: "2+ years ago",         conv: 0.20 },
+];
+
+// Calibrated conversion rates
+const FEED_OPTIONS = [
+  { label: "Yes — same audio feed",  conv: 1.00 },
+  { label: "No — new audio feed",    conv: 0.50 },
+];
+
+const YT_FEED_OPTIONS = [
+  { label: "Yes — same YouTube channel",  conv: 1.00 },
+  { label: "No — new YouTube channel",    conv: 0.50 },
+];
+
+const DEFAULT_CONV = {
+  ig:    { audio: 0.0025, video: 0.005  }, // IG: audio 0.25%, video 0.5%
+  tt:    { audio: 0.001,  video: 0.002  }, // TikTok: audio 0.1%, video 0.2%
+  yt:    { audio: 0.005,  video: 0.200  }, // YT: audio 0.5%, video 20%
+  other: { audio: 0.001,  video: 0.001  }, // X, Threads, LinkedIn: 0.05% audio + 0.05% video
+  pod:   { audio: 0.500,  video: 0.000  }, // prior podcast: 50% base
+};
+
+const IG_OPTIONS = [
+  { label: "None / negligible",  reach: 0       },
+  { label: "~1K",                reach: 1000    },
+  { label: "~5K",                reach: 5000    },
+  { label: "~10K–25K",           reach: 17500   },
+  { label: "~25K–50K",           reach: 37500   },
+  { label: "~50K–100K",          reach: 75000   },
+  { label: "~100K–200K",         reach: 150000  },
+  { label: "~200K–500K",         reach: 350000  },
+  { label: "~500K–1M",           reach: 750000  },
+  { label: "~1M+",               reach: 1250000 },
+];
+const TT_OPTIONS = [
+  { label: "None / negligible",  reach: 0       },
+  { label: "~1K–5K",             reach: 3000    },
+  { label: "~5K–25K",            reach: 15000   },
+  { label: "~25K–100K",          reach: 62500   },
+  { label: "~100K–500K",         reach: 300000  },
+  { label: "~500K–1M",           reach: 750000  },
+  { label: "~1M+",               reach: 1500000 },
+];
+const YT_OPTIONS = [
+  { label: "None",                    views: 0       },
+  { label: "~1K–5K views/video",      views: 3000    },
+  { label: "~5K–25K views/video",     views: 15000   },
+  { label: "~25K–100K views/video",   views: 62500   },
+  { label: "~100K–500K views/video",  views: 300000  },
+  { label: "~500K–2M views/video",    views: 1250000 },
+  { label: "~2M+ views/video",        views: 3000000 },
+];
+const POD_OPTIONS = [
+  { label: "No prior podcast",  avg30d: 0       },
+  { label: "~1K–5K / ep",       avg30d: 3000    },
+  { label: "~5K–15K / ep",      avg30d: 10000   },
+  { label: "~15K–50K / ep",     avg30d: 32500   },
+  { label: "~50K–150K / ep",    avg30d: 100000  },
+  { label: "~150K–500K / ep",   avg30d: 325000  },
+  { label: "~500K+ / ep",       avg30d: 750000  },
+];
+
+const REFERENCE_SHOWS = [
+  { name: "That Sounds Like a Lot",      actual: "3K",       note: "Matt Buechele: modest social, no prior pod" },
+  { name: "Access w/ Alex Heath",        actual: "5K",       note: "~1K IG reach, no YT, no prior pod, B&T niche" },
+  { name: "And Mom",                     actual: "3K",       note: "~100K IG reach; niche sports, very low overlap" },
+  { name: "In the Booth w/ Babish",      actual: "72K",      note: "~300–500K YT views/video → 2K audio / 70K video" },
+  { name: "The Long Game",               actual: "25K→50K",  note: "Mo.1 → mo.6: above-Kara search + network fit" },
+  { name: "Project Swagger",             actual: "12K",      note: "~150K IG reach, audio-dominant, no YT" },
+  { name: "Bird's Eye View",             actual: "75K",      note: "~300K IG reach, high search/timing, big guests" },
+  { name: "Curiosity Shop (video only)", actual: "15K video",note: "Huge hosts, cold YT, evergreen topic drag" },
+  { name: "Tefi Talks",                  actual: "15K",      note: "1.8M TikTok + dormant YT → low conversion" },
+  { name: "Confessions Elite Athlete",   actual: "8K",       note: "Midge: ~117K IG, niche sports, IG-driven" },
+];
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function r5k(n) { return Math.max(0, Math.round(n / 5000) * 5000); }
+function fmtK(n) {
+  n = Math.round(n);
+  if (n >= 1000000) return (n/1000000).toFixed(1).replace(/\.0$/,"") + "M";
+  if (n >= 1000) return (n/1000) + "K";
+  return n.toLocaleString();
+}
+function fmtPct(v) { return (v*100).toFixed(2) + "%"; }
+function parseDLs(str) {
+  const s = String(str).replace(/,/g,"").trim().toLowerCase();
+  if (s.endsWith("m")) return parseFloat(s)*1000000;
+  if (s.endsWith("k")) return parseFloat(s)*1000;
+  return parseFloat(s)||0;
+}
+function tier(t) {
+  if (t < 10000)  return { label: "below goal", bg: "#FCEBEB", color: "#7A1F1F" };
+  if (t < 20000)  return { label: "Emerging",  bg: "#E6F1FB", color: "#0C447C" };
+  if (t < 50000)  return { label: "Developing",      bg: "#FAEEDA", color: "#7A4A00" };
+  if (t < 100000) return { label: "Benchmark met",   bg: "#E4F5EC", color: "#1B6B3A" };
+  if (t < 300000) return { label: "Major",           bg: "#EEEDFE", color: "#3C3489" };
+  return                  { label: "Flagship",        bg: "#FCE8FF", color: "#6B0E8A" };
+}
+
+// ─── Sub-components ───────────────────────────────────────────────────────────
+function SectionLabel({ children }) {
+  return (
+    <div style={{ fontSize: 13, fontWeight: 700, color: "#111", letterSpacing: "0.01em", textTransform: "uppercase", marginBottom: 12, paddingBottom: 8, borderBottom: "2px solid #111" }}>
+      {children}
+    </div>
+  );
+}
+
+function CollapsibleSection({ title, open, onToggle, children }) {
+  return (
+    <div style={{ marginBottom: 0 }}>
+      <button
+        onClick={onToggle}
+        style={{
+          width: "100%", display: "flex", justifyContent: "space-between", alignItems: "center",
+          background: "none", border: "none", cursor: "pointer", padding: "10px 0",
+          borderBottom: open ? "2px solid #111" : "2px solid #111", marginBottom: open ? 14 : 0,
+        }}
+      >
+        <span style={{ fontSize: 13, fontWeight: 700, color: "#111", letterSpacing: "0.01em", textTransform: "uppercase" }}>{title}</span>
+        <span style={{ fontSize: 12, color: "#555", lineHeight: 1, fontWeight: 400 }}>{open ? "▲  collapse" : "▼  enter inputs"}</span>
+      </button>
+      {open && <div>{children}</div>}
+    </div>
+  );
+}
+function ConvInput({ value, onChange, label }) {
+  return (
+    <div style={{ display:"flex", alignItems:"center", gap:5 }}>
+      <span style={{ fontSize:11, color:"#888" }}>{label}</span>
+      <input type="number" min="0" max="100" step="0.01"
+        value={(value*100).toFixed(2)}
+        onChange={e => onChange(parseFloat(e.target.value)/100||0)}
+        style={{ width:62, fontSize:12, padding:"2px 6px", borderRadius:5, border:"1px solid #ddd", textAlign:"right" }} />
+      <span style={{ fontSize:11, color:"#888" }}>%</span>
+    </div>
+  );
+}
+function VolumeRow({ label, sublabel, audioAdd, videoAdd, multiplier, children, convControls }) {
+  const hasNeg = (multiplier !== undefined && multiplier < 1) || (audioAdd !== undefined && audioAdd < 0) || (videoAdd !== undefined && videoAdd < 0);
+  const hasPos = (multiplier !== undefined && multiplier > 1) || (audioAdd > 0) || (videoAdd > 0);
+  const color  = hasNeg ? "#7A1F1F" : hasPos ? "#1B6B3A" : "#aaa";
+  let badge = "—";
+  if (multiplier !== undefined) {
+    badge = multiplier === 1 ? "—" : multiplier + "×";
+  } else {
+    const parts = [];
+    if (audioAdd !== undefined && audioAdd !== 0) parts.push((audioAdd>0?"+":"") + fmtK(audioAdd) + " audio");
+    if (videoAdd !== undefined && videoAdd !== 0) parts.push((videoAdd>0?"+":"") + fmtK(videoAdd) + " video");
+    badge = parts.length ? parts.join(" · ") : "—";
+  }
+  return (
+    <div style={{ marginBottom:12 }}>
+      <div style={{ display:"flex", alignItems:"center", gap:10 }}>
+        <div style={{ minWidth:190, flexShrink:0 }}>
+          <div style={{ fontSize:13, color:"#111" }}>{label}</div>
+          {sublabel && <div style={{ fontSize:11, color:"#999", marginTop:1 }}>{sublabel}</div>}
+        </div>
+        <div style={{ flex:1 }}>{children}</div>
+        <div style={{ fontSize:11, fontWeight:600, minWidth:140, textAlign:"right", color }}>{badge}</div>
+      </div>
+      {convControls && (
+        <div style={{ marginLeft:200, marginTop:5, display:"flex", gap:16, flexWrap:"wrap" }}>
+          {convControls}
+        </div>
+      )}
+    </div>
+  );
+}
+function StyledSelect({ value, onChange, options }) {
+  return (
+    <select value={value} onChange={e => onChange(parseInt(e.target.value))}
+      style={{ width:"100%", fontSize:13, padding:"5px 8px", borderRadius:6, border:"1px solid #ddd", background:"#fff", cursor:"pointer" }}>
+      {options.map((o,i) => <option key={i} value={i}>{o.label}</option>)}
+    </select>
+  );
+}
+function RangeCard({ label, range, audio, video, calcTotal, goal }) {
+  const hit = calcTotal >= goal;
+  const pctVsGoal = goal > 0 ? Math.round((calcTotal - goal) / goal * 100) : 0;
+  const pillLabel = hit
+    ? Math.abs(pctVsGoal) + "% above goal"
+    : Math.abs(pctVsGoal) + "% below goal of " + fmtK(goal);
+  const pillBg    = hit ? "#E4F5EC" : calcTotal > goal * 0.7 ? "#FAEEDA" : "#FCEBEB";
+  const pillColor = hit ? "#1B6B3A" : calcTotal > goal * 0.7 ? "#7A4A00" : "#7A1F1F";
+  return (
+    <div style={{ background:"#F7F7F6", borderRadius:10, padding:"12px 12px 10px", borderTop:"2px solid "+(hit ? "#1B6B3A" : "transparent") }}>
+      <div style={{ fontSize:11, color:"#999", marginBottom:4 }}>{label}</div>
+      <div style={{ fontSize:22, fontWeight:700, color:"#111", letterSpacing:-0.5 }}>{range.label}</div>
+      <div style={{ fontSize:11, color:"#777", marginTop:3 }}>{fmtK(Math.round(audio))} audio · {fmtK(Math.round(video))} video</div>
+      <div style={{ display:"inline-block", fontSize:11, fontWeight:600, padding:"2px 9px", borderRadius:99, marginTop:7, background:pillBg, color:pillColor }}>{pillLabel}</div>
+    </div>
+  );
+}
+function CollabRow({ show, index, onChange, onRemove, colHeaders }) {
+  const pool = parseDLs(show.dlsRaw);
+  const add  = pool > 0 ? Math.round(pool * show.conv) : 0;
+  return (
+    <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:8 }}>
+      <input type="text" placeholder={colHeaders[0]}
+        value={show.name} onChange={e => onChange(index,"name",e.target.value)}
+        style={{ flex:2, fontSize:13, padding:"5px 8px", borderRadius:6, border:"1px solid #ddd" }} />
+      <input type="text" placeholder={colHeaders[1]}
+        value={show.dlsRaw} onChange={e => onChange(index,"dlsRaw",e.target.value)}
+        style={{ flex:2, fontSize:13, padding:"5px 8px", borderRadius:6, border:"1px solid #ddd" }} />
+      <div style={{ display:"flex", alignItems:"center", gap:4, flexShrink:0 }}>
+        <input type="number" min="0" max="100" step="0.01"
+          value={(show.conv*100).toFixed(2)}
+          onChange={e => onChange(index,"conv",parseFloat(e.target.value)/100||0)}
+          style={{ width:62, fontSize:12, padding:"2px 6px", borderRadius:5, border:"1px solid #ddd", textAlign:"right" }} />
+        <span style={{ fontSize:11, color:"#888" }}>%</span>
+      </div>
+      <div style={{ fontSize:11, fontWeight:600, color:add>0?"#1B6B3A":"#aaa", minWidth:60, textAlign:"right", flexShrink:0 }}>
+        {add>0 ? "+"+fmtK(add) : "—"}
+      </div>
+      <button onClick={() => onRemove(index)}
+        style={{ fontSize:14, color:"#bbb", background:"none", border:"none", cursor:"pointer", padding:"0 2px" }}>✕</button>
+    </div>
+  );
+}
+
+const sep = <div style={{ borderTop:"0.5px solid #E8E8E6", margin:"24px 0" }} />;
+
+// ─── Main ─────────────────────────────────────────────────────────────────────
+function App() {
+  const [goalRaw, setGoalRaw] = useState("50K");
+  const goal = parseDLs(goalRaw) || DEFAULT_GOAL;
+  const [trajectoryIdx, setTrajectoryIdx] = useState(1); // default: moderate
+  const [audioSplitPct, setAudioSplitPct] = useState(40); // default 40% audio
+
+  // Podcast history
+  const [podRaw, setPodRaw]         = useState("");
+  const [recencyIdx, setRecencyIdx] = useState(4);
+  const [feedIdx, setFeedIdx]       = useState(1); // default: new feed
+  const [podConvOverride, setPodConvOverride] = useState(null);
+  // YouTube podcast history
+  const [ytPodRaw, setYtPodRaw]               = useState("");
+  const [ytRecencyIdx, setYtRecencyIdx]       = useState(4);
+  const [ytFeedIdx, setYtFeedIdx]             = useState(1);
+  const [ytPodConvOverride, setYtPodConvOverride] = useState(null); // null = use derived value
+
+  // Collapsible sections
+  const [openPodHistory, setOpenPodHistory]   = useState(false);
+  const [openInitial, setOpenInitial]         = useState(false);
+  const [openSocial, setOpenSocial]           = useState(false);
+  const [openPromo, setOpenPromo]             = useState(false);
+  const [searchIdx, setSearchIdx]   = useState(0);
+
+  // Social
+  const [igIdx, setIgIdx]           = useState(0);
+  const [ttIdx, setTtIdx]           = useState(0);
+  const [ytIdx, setYtIdx]           = useState(0);
+  const [ytDormant, setYtDormant]   = useState(false);
+  const [otherFollowers, setOtherFollowers] = useState("");
+
+  // Promotional
+  const [promoIdx, setPromoIdx]               = useState(2); // default: Standard 2M
+  const [promoConv, setPromoConv]             = useState(PROMO_OPTIONS[2].defaultConv);
+  const [platformPromoIdx, setPlatformPromoIdx] = useState(0);
+  const [pressIdx, setPressIdx]               = useState(0);
+  const [overlapShows, setOverlapShows]       = useState([{ name:"", dlsRaw:"", conv:0.005 }]);
+  const [additionalTactics, setAdditionalTactics] = useState([{ name:"", dlsRaw:"", conv:0.005 }]);
+
+  // Other factors
+  const [newsinessIdx, setNewsinessIdx]   = useState(1);
+  const [networkFitIdx, setNetworkFitIdx] = useState(0);
+  const [guestIdx, setGuestIdx]           = useState(0);
+
+  // Conv rates
+  const [conv, setConv] = useState({ ...DEFAULT_CONV });
+  function setConvField(ch, side, val) { setConv(p => ({ ...p, [ch]: { ...p[ch], [side]: val } })); }
+
+  // Overlap shows helpers
+  function addShow() { setOverlapShows(p => [...p, { name:"", dlsRaw:"", conv:0.005 }]); }
+  function removeShow(i) { setOverlapShows(p => p.filter((_,idx) => idx!==i)); }
+  function updateShow(i, field, val) { setOverlapShows(p => p.map((s,idx) => idx===i ? {...s,[field]:val} : s)); }
+
+  // Additional tactics helpers
+  function addTactic() { setAdditionalTactics(p => [...p, { name:"", dlsRaw:"", conv:0.005 }]); }
+  function removeTactic(i) { setAdditionalTactics(p => p.filter((_,idx) => idx!==i)); }
+  function updateTactic(i, field, val) { setAdditionalTactics(p => p.map((s,idx) => idx===i ? {...s,[field]:val} : s)); }
+
+  // ── Compute ────────────────────────────────────────────────────────────
+  const igReach     = IG_OPTIONS[igIdx].reach;
+  const ttReach     = TT_OPTIONS[ttIdx].reach;
+  const ytViews     = ytDormant ? 0 : YT_OPTIONS[ytIdx].views;
+  const otherFollow = parseDLs(otherFollowers);
+
+  const igAudio    = igReach    * conv.ig.audio;
+  const igVideo    = igReach    * conv.ig.video;
+  const ttAudio    = ttReach    * conv.tt.audio;
+  const ttVideo    = ttReach    * conv.tt.video;
+  const ytAudio    = ytViews    * conv.yt.audio;
+  const ytVideo    = ytViews    * conv.yt.video;
+  const otherAudio = otherFollow * conv.other.audio;
+  const otherVideo = otherFollow * conv.other.video;
+
+  const searchOpt     = SEARCH_OPTIONS[searchIdx];
+  const newsinessOpt  = NEWSINESS_OPTIONS[newsinessIdx];
+  const networkFitOpt = NETWORK_FIT_OPTIONS[networkFitIdx];
+  const guestOpt      = GUEST_OPTIONS[guestIdx];
+  const platformOpt   = PLATFORM_PROMO_OPTIONS[platformPromoIdx];
+  const pressOpt      = PRESS_OPTIONS[pressIdx];
+
+  const searchMult   = searchOpt.multiplier;
+  const combinedMult = searchMult * newsinessOpt.multiplier * networkFitOpt.multiplier * guestOpt.multiplier;
+
+  const promoAudio = PROMO_OPTIONS[promoIdx].value * promoConv;
+
+  const overlapTotals = overlapShows.reduce((acc,s) => {
+    const dls = parseDLs(s.dlsRaw);
+    if (dls <= 0) return acc;
+    acc.audio += dls * s.conv;
+    acc.pool  += dls;
+    return acc;
+  }, { audio:0, pool:0 });
+
+  const tacticTotals = additionalTactics.reduce((acc,s) => {
+    const reach = parseDLs(s.dlsRaw);
+    if (reach <= 0) return acc;
+    acc.audio += reach * s.conv;
+    acc.pool  += reach;
+    return acc;
+  }, { audio:0, pool:0 });
+
+  const podAvg30d      = parseDLs(podRaw);
+  const recencyConv    = RECENCY_OPTIONS[recencyIdx].conv;
+  const feedConv       = FEED_OPTIONS[feedIdx].conv;
+  const derivedPodConv = recencyConv * feedConv; // e.g. same feed + 0-3mo = 0.9 * 1.0 = 90%
+  const podConvPct     = podConvOverride !== null ? podConvOverride : derivedPodConv;
+  const podAudio       = podAvg30d * podConvPct;
+
+  // YouTube podcast history
+  const ytPodViews    = parseDLs(ytPodRaw);
+  const ytRecencyConv = RECENCY_OPTIONS[ytRecencyIdx].conv;
+  const ytFeedConv    = YT_FEED_OPTIONS[ytFeedIdx].conv;
+  const derivedYtConv = ytRecencyConv * ytFeedConv;
+  const ytPodConvPct  = ytPodConvOverride !== null ? ytPodConvOverride : derivedYtConv;
+  const ytPodVideo    = ytPodViews * ytPodConvPct;
+
+  // Cancellation: prior podcast history bakes in social signals
+  const hasPriorAudio   = podAvg30d > 0;
+  const hasPriorYt      = ytPodViews > 0;
+  const effIgAudio      = hasPriorAudio ? 0 : igAudio;
+  const effIgVideo      = hasPriorYt    ? 0 : igVideo;
+  const effTtAudio      = hasPriorAudio ? 0 : ttAudio;
+  const effTtVideo      = hasPriorYt    ? 0 : ttVideo;
+  const effYtAudio      = hasPriorAudio ? 0 : ytAudio;
+  const effYtVideo      = hasPriorYt    ? 0 : ytVideo;
+  const effOtherAudio   = hasPriorAudio ? 0 : otherAudio;
+  const effOtherVideo   = hasPriorYt    ? 0 : otherVideo;
+
+  const totalAudioAdd = effIgAudio + effTtAudio + effYtAudio + effOtherAudio
+    + promoAudio + platformOpt.audio + pressOpt.audio
+    + overlapTotals.audio + tacticTotals.audio + podAudio;
+  const totalVideoAdd = effIgVideo + effTtVideo + effYtVideo + effOtherVideo + ytPodVideo + pressOpt.video;
+
+  // Audio/video split — driven by platform profile
+  const as = audioSplitPct / 100;
+  const vs = 1 - as;
+
+  const qg = TRAJECTORY_OPTIONS[trajectoryIdx].qGrowth;
+  // Growth curve uses selected trajectory; each milestone is cumulative quarter-over-quarter
+  const GROWTH = [1.0, qg, qg * qg, qg * qg * qg * qg];
+
+  function project(g) {
+    const audio = Math.max(0, (BASE_AUDIO * as * g + totalAudioAdd) * combinedMult);
+    const video = Math.max(0, (BASE_VIDEO * vs * g + totalVideoAdd) * combinedMult);
+    const calc  = audio + video;
+    return { audio, video, calc, range: getRange(calc) };
+  }
+
+  const projs    = GROWTH.map((g,i) => ({ label: PERIOD_LABELS[i], ...project(g) }));
+  const benchP   = projs.find(p => p.calc >= goal);
+  const m1Calc   = projs[0].calc;
+  const m12Calc  = projs[3].calc;
+  const annual   = (m12Calc - m1Calc) / (m1Calc || 1);
+  const trajColor= annual < 0.10 ? "#888" : annual < 0.50 ? "#378ADD" : "#1B6B3A";
+  const trajLabel= annual < 0.10 ? "Flat / slow" : annual < 0.50 ? "Moderate growth" : "Rapid growth";
+
+  const qVals = [
+    { label:"Q1 (mo 3)",  raw: projs[1].calc, range: projs[1].range.label },
+    { label:"Q2 (mo 6)",  raw: projs[2].calc, range: projs[2].range.label },
+    { label:"Q3 (mo 9)",  raw: (projs[2].calc+projs[3].calc)/2, range: getRange((projs[2].calc+projs[3].calc)/2).label },
+    { label:"Q4 (mo 12)", raw: projs[3].calc, range: projs[3].range.label },
+  ];
+
+  const curveLabel = TRAJECTORY_OPTIONS[trajectoryIdx].label;
+
+  const breakdown = [
+    { name:"IG typical reach",              audio: Math.round(igAudio),   video: Math.round(igVideo),   mult: null },
+    { name:"TikTok typical reach",          audio: Math.round(ttAudio),   video: Math.round(ttVideo),   mult: null },
+    { name:"YouTube typical views",         audio: Math.round(ytAudio),   video: Math.round(ytVideo),   mult: null },
+    { name:"Other social (X, Threads, LinkedIn)", audio: Math.round(otherAudio), video: Math.round(otherVideo), mult: null },
+    { name:"Search interest",               audio: null,                  video: null,   mult: searchMult!==1 ? searchMult+"×" : "1.0×" },
+    { name:"VMPN audio promo",              audio: Math.round(promoAudio),video: 0,                      mult: null },
+    { name:"Audio platform promotion",      audio: platformOpt.audio,     video: 0,                      mult: null },
+    { name:"Podcast guesting / collab opportunities",  audio: Math.round(overlapTotals.audio), video: 0,            mult: null },
+    { name:"Additional promo tactics",      audio: Math.round(tacticTotals.audio),  video: 0,            mult: null },
+    { name:"Prior podcast audio audience",  audio: Math.round(podAudio),  video: 0,    mult: null, hi: true },
+    { name:"Prior podcast YouTube audience", audio: 0, video: Math.round(ytPodVideo), mult: null, hi: true },
+    { name:"Topic newsiness",               audio: null,                  video: null,                   mult: newsinessOpt.multiplier!==1 ? newsinessOpt.multiplier+"×" : "1.0×" },
+    { name:"Network category fit",          audio: null,                  video: null,                   mult: networkFitOpt.multiplier!==1 ? networkFitOpt.multiplier+"×" : "1.0×" },
+    { name:"Reach / relevance of guests",   audio: null,                  video: null,                   mult: guestOpt.multiplier!==1 ? guestOpt.multiplier+"×" : "1.0×" },
+  ];
+
+  // ── Render ──────────────────────────────────────────────────────────────
+  return (
+    <div style={{ fontFamily:"system-ui, -apple-system, sans-serif", maxWidth:860, padding:"20px 0 40px", color:"#111" }}>
+
+      {/* ── GOAL SECTION ── */}
+      <div style={{ background:"rgba(255, 247, 210, 0.6)", border:"0.5px solid #E8D87A", borderRadius:10, padding:"10px 16px", marginBottom:18 }}>
+        <div style={{ fontSize:11, fontWeight:700, letterSpacing:"0.06em", textTransform:"uppercase", color:"#8A7000", marginBottom:8 }}>Goal</div>
+        <div style={{ display:"flex", alignItems:"center", gap:12, flexWrap:"wrap" }}>
+          <div style={{ display:"flex", alignItems:"center", gap:6, flex:"1 1 auto", minWidth:180 }}>
+            <span style={{ fontSize:12, color:"#666", whiteSpace:"nowrap" }}>Year 1 goal</span>
+            <input type="text" value={goalRaw} onChange={e => setGoalRaw(e.target.value)}
+              style={{ width:72, fontSize:13, padding:"3px 7px", borderRadius:5, border:"1px solid #D4C060", background:"rgba(255,255,255,0.7)", textAlign:"right", fontWeight:700 }} />
+            <span style={{ fontSize:12, color:"#666" }}>combined / ep</span>
+          </div>
+          <div style={{ width:"0.5px", height:20, background:"#D4C060", flexShrink:0 }} />
+          <div style={{ display:"flex", alignItems:"center", gap:6, flex:"1 1 auto", minWidth:220 }}>
+            <span style={{ fontSize:12, color:"#666", whiteSpace:"nowrap" }}>Trajectory</span>
+            <select value={trajectoryIdx} onChange={e => setTrajectoryIdx(parseInt(e.target.value))}
+              style={{ fontSize:12, padding:"3px 6px", borderRadius:5, border:"1px solid #D4C060", background:"rgba(255,255,255,0.7)", flex:1 }}>
+              {TRAJECTORY_OPTIONS.map((o,i) => <option key={i} value={i}>{o.label}</option>)}
+            </select>
+          </div>
+          <div style={{ width:"0.5px", height:20, background:"#D4C060", flexShrink:0 }} />
+          <div style={{ display:"flex", alignItems:"center", gap:6, flex:"0 0 auto" }}>
+            <span style={{ fontSize:12, color:"#666", whiteSpace:"nowrap" }}>Audio split</span>
+            <input type="number" min={0} max={100} step={5}
+              value={audioSplitPct} onChange={e => setAudioSplitPct(Math.min(100, Math.max(0, parseInt(e.target.value)||0)))}
+              style={{ width:48, fontSize:13, padding:"3px 6px", borderRadius:5, border:"1px solid #D4C060", background:"rgba(255,255,255,0.7)", textAlign:"right", fontWeight:600 }} />
+            <span style={{ fontSize:12, color:"#666" }}>% audio · {100 - audioSplitPct}% video</span>
+          </div>
+        </div>
+      </div>
+
+      <div style={{ background:"#F7F7F6", borderRadius:10, padding:"10px 14px", marginBottom:24, fontSize:12, color:"#666", lineHeight:1.6 }}>
+        Baseline: <strong style={{ color:"#111" }}>zero</strong> (true cold start with no social presence, no prior podcast, and no promotional support). All factors add listeners via reach × conversion, then multipliers applied. Default split: 40% audio / 60% video, adjusted by platform profile. Results shown as ranges.
+      </div>
+
+      {/* ── 1. PROJECTIONS ── */}
+      <SectionLabel>Projected 30-day episode reach</SectionLabel>
+
+      <div style={{ display:"grid", gridTemplateColumns:"repeat(4, minmax(0,1fr))", gap:8, marginBottom:14 }}>
+        {projs.map(p => <RangeCard key={p.label} label={p.label} range={p.range} audio={p.audio} video={p.video} calcTotal={p.calc} goal={goal} />)}
+      </div>
+
+      <div style={{ marginBottom:14 }}>
+        {qVals.map(q => {
+          const pct = Math.min(100, Math.round(q.raw/(m12Calc||1)*100));
+          return (
+            <div key={q.label} style={{ display:"flex", alignItems:"center", gap:10, marginBottom:6 }}>
+              <div style={{ fontSize:12, color:"#777", minWidth:100 }}>{q.label}</div>
+              <div style={{ flex:1, height:5, background:"#EBEBEB", borderRadius:3, overflow:"hidden" }}>
+                <div style={{ width:pct+"%", height:5, background:trajColor, borderRadius:3 }} />
+              </div>
+              <div style={{ fontSize:12, fontWeight:600, color:"#111", minWidth:55, textAlign:"right" }}>{q.range}</div>
+            </div>
+          );
+        })}
+
+      </div>
+
+      <div style={{ padding:"12px 14px", borderRadius:10, border:"0.5px solid #E0E0DE", background:"#fff", marginBottom:6 }}>
+        {/* Goal status */}
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", fontSize:12, marginBottom:4 }}>
+          <span style={{ color:"#666" }}>Year 1 goal ({fmtK(goal)} combined / ep)</span>
+          <span style={{ fontSize:12, fontWeight:600, color: benchP ? "#1B6B3A" : "#A32D2D" }}>
+            {benchP ? "reached by "+benchP.label+" ✓" : "not reached in year 1"}
+          </span>
+        </div>
+        {[
+          ["Combined multiplier", combinedMult.toFixed(2)+"×", combinedMult>=1?"#1B6B3A":"#A32D2D"],
+          ["Expected trajectory", TRAJECTORY_OPTIONS[trajectoryIdx].label, "#111"],
+        ].map(([lbl,val,color]) => (
+          <div key={lbl} style={{ display:"flex", justifyContent:"space-between", fontSize:12, marginBottom:3 }}>
+            <span style={{ color:"#666" }}>{lbl}</span>
+            <span style={{ fontWeight:600, color }}>{val}</span>
+          </div>
+        ))}
+      </div>
+
+      {sep}
+
+      {sep}
+
+      {/* ── 2. INITIAL INPUTS ── */}
+      <CollapsibleSection title="Initial Inputs / Multipliers" open={openInitial} onToggle={() => setOpenInitial(o => !o)}>
+
+
+
+      <VolumeRow label="Host search interest / cultural presence"
+        sublabel="Check trends.google.com — compare host name to Kara Swisher as baseline (100)"
+        multiplier={searchOpt.multiplier}>
+        <StyledSelect value={searchIdx} onChange={setSearchIdx} options={SEARCH_OPTIONS} />
+      </VolumeRow>
+
+
+      <VolumeRow label="Topic newsiness / relevance"
+        sublabel="How often will episodes tie to current events or trending topics?"
+        multiplier={newsinessOpt.multiplier}>
+        <StyledSelect value={newsinessIdx} onChange={setNewsinessIdx} options={NEWSINESS_OPTIONS} />
+      </VolumeRow>
+
+      <VolumeRow label="Network category fit"
+        sublabel="How well does this show's topic align with VMPN's existing large audiences?"
+        multiplier={networkFitOpt.multiplier}>
+        <StyledSelect value={networkFitIdx} onChange={setNetworkFitIdx} options={NETWORK_FIT_OPTIONS} />
+      </VolumeRow>
+
+      <VolumeRow label="Reach / relevance of guests on the show"
+        sublabel="Expected caliber and relevance of guests in first month"
+        multiplier={guestOpt.multiplier}>
+        <StyledSelect value={guestIdx} onChange={setGuestIdx} options={GUEST_OPTIONS} />
+      </VolumeRow>
+
+      </CollapsibleSection>
+
+      {sep}
+
+
+      {/* ── PODCAST HISTORY ── */}
+      <CollapsibleSection title="Relevant Podcast History" open={openPodHistory} onToggle={() => setOpenPodHistory(o => !o)}>
+        <div style={{ background:"#FFF8F0", border:"0.5px solid #F0D9B5", borderRadius:8, padding:"8px 12px", marginBottom:12, fontSize:12, color:"#666", lineHeight:1.5 }}>
+          Prior podcast performance is the strongest single predictor — it integrates the host's social pull, search presence, and category appeal as actual listening behavior.
+        </div>
+
+        <VolumeRow label="Prior show avg. 30D downloads / ep" sublabel="Host's most recent podcast — enter a number (e.g. 50K, 250000)"
+          audioAdd={Math.round(podAudio)} videoAdd={0}>
+          <input type="text" placeholder="e.g. 50K or 250000"
+            value={podRaw} onChange={e => setPodRaw(e.target.value)}
+            style={{ width:"100%", fontSize:13, padding:"5px 8px", borderRadius:6, border:"1px solid #ddd" }} />
+        </VolumeRow>
+
+        {true && (<>
+          <VolumeRow label="When was the last episode published?"
+            sublabel={"Recency factor: "+fmtPct(RECENCY_OPTIONS[recencyIdx].conv)}
+            audioAdd={0} videoAdd={0}>
+            <StyledSelect value={recencyIdx} onChange={v => { setRecencyIdx(v); setPodConvOverride(null); }} options={RECENCY_OPTIONS} />
+          </VolumeRow>
+
+          <VolumeRow label="Are we using the same audio feed?"
+            sublabel="Same feed = existing subscribers carry over"
+            audioAdd={0} videoAdd={0}>
+            <StyledSelect value={feedIdx} onChange={v => { setFeedIdx(v); setPodConvOverride(null); }} options={FEED_OPTIONS} />
+          </VolumeRow>
+
+          <div style={{ marginLeft:200, marginBottom:8, fontSize:12, color:"#666", background:"#F7F7F6", borderRadius:8, padding:"7px 12px" }}>
+            <div style={{ display:"flex", alignItems:"center", gap:6, marginBottom:4 }}>
+              <span>Expected feed conversion:</span>
+              <input type="number" min="0" max="100" step="1"
+                value={Math.round(podConvPct * 100)}
+                onChange={e => setPodConvOverride(Math.min(1, Math.max(0, parseFloat(e.target.value)/100||0)))}
+                style={{ width:56, fontSize:12, padding:"1px 5px", borderRadius:4, border:"1px solid #ddd", textAlign:"right", fontWeight:600 }} />
+              <span>%</span>
+              {podConvOverride !== null && (
+                <button onClick={() => setPodConvOverride(null)}
+                  style={{ fontSize:11, color:"#888", background:"none", border:"none", cursor:"pointer", marginLeft:4 }}>
+                  reset to default
+                </button>
+              )}
+            </div>
+            {fmtK(podAvg30d)} avg DLs × {fmtPct(podConvPct)} conv = <strong style={{ color:"#111" }}>+{fmtK(Math.round(podAudio))} audio listeners</strong>
+          </div>
+
+          {/* YouTube podcast history */}
+          <div style={{ borderTop:"0.5px solid #E8E8E6", marginTop:14, paddingTop:14 }}>
+
+            <VolumeRow label="Prior show avg. 30D YouTube views / ep" sublabel="Enter a number (e.g. 20K, 100000)"
+              audioAdd={0} videoAdd={Math.round(ytPodVideo)}>
+              <input type="text" placeholder="e.g. 20K or 100000"
+                value={ytPodRaw} onChange={e => { setYtPodRaw(e.target.value); setYtPodConvOverride(null); }}
+                style={{ width:"100%", fontSize:13, padding:"5px 8px", borderRadius:6, border:"1px solid #ddd" }} />
+            </VolumeRow>
+
+            <VolumeRow label="When was the last episode published?" sublabel={"Recency factor: "+fmtPct(RECENCY_OPTIONS[ytRecencyIdx].conv)} audioAdd={0} videoAdd={0}>
+              <StyledSelect value={ytRecencyIdx} onChange={v => { setYtRecencyIdx(v); setYtPodConvOverride(null); }} options={RECENCY_OPTIONS} />
+            </VolumeRow>
+
+            <VolumeRow label="Are we using the same YouTube channel?" sublabel="Same channel = existing subscribers carry over" audioAdd={0} videoAdd={0}>
+              <StyledSelect value={ytFeedIdx} onChange={v => { setYtFeedIdx(v); setYtPodConvOverride(null); }} options={YT_FEED_OPTIONS} />
+            </VolumeRow>
+
+            <div style={{ marginLeft:200, marginBottom:8, fontSize:12, color:"#666", background:"#F7F7F6", borderRadius:8, padding:"7px 12px" }}>
+              <div style={{ display:"flex", alignItems:"center", gap:6, marginBottom:4 }}>
+                <span>Expected YouTube conversion:</span>
+                <input type="number" min="0" max="100" step="1"
+                  value={Math.round(ytPodConvPct * 100)}
+                  onChange={e => setYtPodConvOverride(Math.min(1, Math.max(0, parseFloat(e.target.value)/100||0)))}
+                  style={{ width:56, fontSize:12, padding:"1px 5px", borderRadius:4, border:"1px solid #ddd", textAlign:"right", fontWeight:600 }} />
+                <span>%</span>
+                {ytPodConvOverride !== null && (
+                  <button onClick={() => setYtPodConvOverride(null)}
+                    style={{ fontSize:11, color:"#888", background:"none", border:"none", cursor:"pointer", marginLeft:4 }}>
+                    reset to default
+                  </button>
+                )}
+              </div>
+              {fmtK(ytPodViews)} avg views × {fmtPct(ytPodConvPct)} conv = <strong style={{ color:"#111" }}>+{fmtK(Math.round(ytPodVideo))} video listeners</strong>
+            </div>
+          </div>
+
+          {(hasPriorAudio || hasPriorYt) && (
+            <div style={{ marginTop:10, padding:"7px 12px", borderRadius:8, background:"#EEF4FF", border:"0.5px solid #BDD0F5", fontSize:12, color:"#0C447C" }}>
+              Host social & platform reach factors are excluded from this projection — their impact is already captured in the prior podcast history above.
+            </div>
+          )}
+        </>)}
+      </CollapsibleSection>
+
+      {sep}
+
+      {/* ── 3. HOST SOCIAL & PLATFORM REACH ── */}
+      <CollapsibleSection title="Host Social & Platform Reach" open={openSocial} onToggle={() => setOpenSocial(o => !o)}>
+      <VolumeRow label="Instagram typical post reach" sublabel="Avg reach per organic post — video > audio"
+        audioAdd={Math.round(igAudio)} videoAdd={Math.round(igVideo)}
+        convControls={[
+          <ConvInput key="ig-a" value={conv.ig.audio} onChange={v => setConvField("ig","audio",v)} label="→ audio" />,
+          <ConvInput key="ig-v" value={conv.ig.video} onChange={v => setConvField("ig","video",v)} label="→ video" />,
+        ]}>
+        <StyledSelect value={igIdx} onChange={setIgIdx} options={IG_OPTIONS} />
+      </VolumeRow>
+      <VolumeRow label="TikTok typical post reach" sublabel="Avg reach per organic post"
+        audioAdd={Math.round(ttAudio)} videoAdd={Math.round(ttVideo)}
+        convControls={[
+          <ConvInput key="tta" value={conv.tt.audio} onChange={v => setConvField("tt","audio",v)} label="→ audio" />,
+          <ConvInput key="ttv" value={conv.tt.video} onChange={v => setConvField("tt","video",v)} label="→ video" />,
+        ]}>
+        <StyledSelect value={ttIdx} onChange={setTtIdx} options={TT_OPTIONS} />
+      </VolumeRow>
+      <VolumeRow label="YouTube typical video views" sublabel="Avg views per video on host's channel"
+        audioAdd={Math.round(ytAudio)} videoAdd={Math.round(ytVideo)}
+        convControls={[
+          <ConvInput key="yta" value={conv.yt.audio} onChange={v => setConvField("yt","audio",v)} label="→ audio" />,
+          <ConvInput key="ytv" value={conv.yt.video} onChange={v => setConvField("yt","video",v)} label="→ video" />,
+          <label key="dorm" style={{ display:"flex", alignItems:"center", gap:5, fontSize:11, color:"#888", cursor:"pointer" }}>
+            <input type="checkbox" checked={ytDormant} onChange={e => setYtDormant(e.target.checked)} />
+            Dormant channel
+          </label>,
+        ]}>
+        <StyledSelect value={ytIdx} onChange={setYtIdx} options={YT_OPTIONS} />
+      </VolumeRow>
+      <VolumeRow label="Other active social channels (e.g. X, Threads, LinkedIn)" sublabel="Enter total followers"
+        audioAdd={Math.round(otherAudio)} videoAdd={Math.round(otherVideo)}
+        convControls={[
+          <ConvInput key="other-a" value={conv.other.audio} onChange={v => setConvField("other","audio",v)} label="→ audio" />,
+          <ConvInput key="other-v" value={conv.other.video} onChange={v => setConvField("other","video",v)} label="→ video" />,
+        ]}>
+        <input type="text" placeholder="Followers (e.g. 150K or 1.2M)"
+          value={otherFollowers} onChange={e => setOtherFollowers(e.target.value)}
+          style={{ width:"100%", fontSize:13, padding:"5px 8px", borderRadius:6, border:"1px solid #ddd" }} />
+      </VolumeRow>
+
+      </CollapsibleSection>
+
+      {sep}
+
+      {/* ── 4. PROMOTIONAL FACTORS ── */}
+      <CollapsibleSection title="Major Promotional Factors" open={openPromo} onToggle={() => setOpenPromo(o => !o)}>
+
+      <VolumeRow label="VMPN audio promo impressions" sublabel="Total impressions at launch"
+        audioAdd={Math.round(promoAudio)} videoAdd={0}
+        convControls={[<ConvInput key="p" value={promoConv} onChange={setPromoConv} label="→ audio conv." />]}>
+        <select value={promoIdx} onChange={e => {
+            const idx = parseInt(e.target.value);
+            setPromoIdx(idx);
+            setPromoConv(PROMO_OPTIONS[idx].defaultConv);
+          }}
+          style={{ width:"100%", fontSize:13, padding:"5px 8px", borderRadius:6, border:"1px solid #ddd", background:"#fff" }}>
+          {PROMO_OPTIONS.map((o,i) => <option key={i} value={i}>{o.label}</option>)}
+        </select>
+      </VolumeRow>
+
+      <VolumeRow label="Expected audio platform promotion" sublabel="Spotify, Apple, or YouTube editorial / feature placement — audio only"
+        audioAdd={platformOpt.audio} videoAdd={0}>
+        <StyledSelect value={platformPromoIdx} onChange={setPlatformPromoIdx} options={PLATFORM_PROMO_OPTIONS} />
+      </VolumeRow>
+
+      <VolumeRow label="Expected (non-podcast) press attention" sublabel="Earned media coverage at launch"
+        audioAdd={pressOpt.audio} videoAdd={pressOpt.video}>
+        <StyledSelect value={pressIdx} onChange={setPressIdx} options={PRESS_OPTIONS} />
+      </VolumeRow>
+
+      {/* Podcast guesting / collab opportunities */}
+      <div style={{ marginBottom:14 }}>
+        <div style={{ fontSize:13, fontWeight:500, color:"#111", marginBottom:3 }}>Podcast guesting / collab opportunities</div>
+        <div style={{ fontSize:11, color:"#999", marginBottom:8 }}>Shows whose audiences closely map to this new show. Enter avg 30D downloads + expected conversion %.</div>
+        <div style={{ display:"flex", gap:8, marginBottom:6 }}>
+          <div style={{ flex:2, fontSize:11, color:"#888", fontWeight:600 }}>Show name</div>
+          <div style={{ flex:2, fontSize:11, color:"#888", fontWeight:600 }}>Avg 30D downloads</div>
+          <div style={{ width:100, fontSize:11, color:"#888", fontWeight:600 }}>Expected conv. %</div>
+          <div style={{ width:60, fontSize:11, color:"#888", fontWeight:600, textAlign:"right" }}>Adds</div>
+          <div style={{ width:20 }} />
+        </div>
+        {overlapShows.map((s,i) => (
+          <CollabRow key={i} show={s} index={i} onChange={updateShow} onRemove={removeShow}
+            colHeaders={["Show name","Avg 30D downloads"]} />
+        ))}
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginTop:2 }}>
+          <button onClick={addShow} style={{ fontSize:12, color:"#378ADD", background:"none", border:"none", cursor:"pointer", padding:0, fontWeight:600 }}>+ Add show</button>
+          {overlapTotals.pool > 0 && (
+            <div style={{ fontSize:12, color:"#666" }}>
+              Combined pool: <strong style={{ color:"#111" }}>{fmtK(overlapTotals.pool)}</strong> → <strong style={{ color:"#1B6B3A" }}>+{fmtK(Math.round(overlapTotals.audio))} audio</strong>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Additional promotional tactics */}
+      <div style={{ marginBottom:10 }}>
+        <div style={{ fontSize:13, fontWeight:500, color:"#111", marginBottom:3 }}>Additional promotional tactics</div>
+        <div style={{ fontSize:11, color:"#999", marginBottom:8 }}>Any other promotional activity with a measurable reach (newsletters, partnerships, paid media, etc.).</div>
+        <div style={{ display:"flex", gap:8, marginBottom:6 }}>
+          <div style={{ flex:2, fontSize:11, color:"#888", fontWeight:600 }}>Tactic name</div>
+          <div style={{ flex:2, fontSize:11, color:"#888", fontWeight:600 }}>Impressions / reach</div>
+          <div style={{ width:100, fontSize:11, color:"#888", fontWeight:600 }}>Expected conv. %</div>
+          <div style={{ width:60, fontSize:11, color:"#888", fontWeight:600, textAlign:"right" }}>Adds</div>
+          <div style={{ width:20 }} />
+        </div>
+        {additionalTactics.map((s,i) => (
+          <CollabRow key={i} show={s} index={i} onChange={updateTactic} onRemove={removeTactic}
+            colHeaders={["Tactic name","Impressions / reach"]} />
+        ))}
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginTop:2 }}>
+          <button onClick={addTactic} style={{ fontSize:12, color:"#378ADD", background:"none", border:"none", cursor:"pointer", padding:0, fontWeight:600 }}>+ Add tactic</button>
+          {tacticTotals.pool > 0 && (
+            <div style={{ fontSize:12, color:"#666" }}>
+              Total reach: <strong style={{ color:"#111" }}>{fmtK(tacticTotals.pool)}</strong> → <strong style={{ color:"#1B6B3A" }}>+{fmtK(Math.round(tacticTotals.audio))} audio</strong>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {sep}
+
+      {/* ── 5. OTHER FACTORS ── */}
+      
+      </CollapsibleSection>
+
+      {sep}
+
+      {/* ── FACTOR BREAKDOWN ── */}
+      <SectionLabel>Factor breakdown — month 1</SectionLabel>
+      <div style={{ border:"0.5px solid #E8E8E6", borderRadius:10, overflow:"hidden" }}>
+        <div style={{ display:"grid", gridTemplateColumns:"1fr 100px 100px" }}>
+          {["Factor","Audio","Video / Mult"].map(h => (
+            <div key={h} style={{ fontSize:11, fontWeight:600, color:"#888", padding:"7px 12px", background:"#F7F7F6", borderBottom:"0.5px solid #E8E8E6", textAlign:h==="Factor"?"left":"right" }}>{h}</div>
+          ))}
+          {breakdown.map((r,i) => {
+            const isLast = i === breakdown.length - 1;
+            const rowBg  = r.hi ? "#FFF8F0" : "transparent";
+            const border = isLast ? "none" : "0.5px solid #F0F0EE";
+            const aVal   = r.audio === null ? "—" : r.audio === 0 ? "—" : (r.audio>0?"+":"") + fmtK(r.audio);
+            const vVal   = r.mult !== null ? r.mult : r.video === 0 ? "—" : (r.video>0?"+":"") + fmtK(r.video);
+            const aColor = !r.audio ? "#bbb" : r.audio>0 ? "#1B6B3A" : "#7A1F1F";
+            const vColor = r.mult ? (parseFloat(r.mult)<1 ? "#7A1F1F" : r.mult==="1.0×" ? "#bbb" : "#1B6B3A") : r.video>0 ? "#1B6B3A" : "#bbb";
+            return [
+              <div key={"n"+i} style={{ fontSize:12, padding:"6px 12px", background:rowBg, borderBottom:border, fontWeight:r.hi?600:400, color:"#333" }}>{r.name}</div>,
+              <div key={"a"+i} style={{ fontSize:12, padding:"6px 12px", background:rowBg, borderBottom:border, textAlign:"right", fontWeight:500, color:aColor }}>{aVal}</div>,
+              <div key={"v"+i} style={{ fontSize:12, padding:"6px 12px", background:rowBg, borderBottom:border, textAlign:"right", fontWeight:500, color:vColor }}>{vVal}</div>,
+            ];
+          })}
+          {/* Calculated total row */}
+          <div style={{ fontSize:12, color:"#555", padding:"7px 12px", background:"#F7F7F6", borderTop:"0.5px solid #E8E8E6" }}>Calculated audience</div>
+          <div style={{ fontSize:12, fontWeight:500, color:"#555", padding:"7px 12px", background:"#F7F7F6", borderTop:"0.5px solid #E8E8E6", textAlign:"right" }}>{fmtK(Math.round(projs[0].audio))}</div>
+          <div style={{ fontSize:12, fontWeight:500, color:"#555", padding:"7px 12px", background:"#F7F7F6", borderTop:"0.5px solid #E8E8E6", textAlign:"right" }}>{fmtK(Math.round(projs[0].video))}</div>
+          {/* Range row */}
+          <div style={{ fontSize:12, fontWeight:700, color:"#111", padding:"7px 12px", background:"#F7F7F6", borderTop:"0.5px solid #E0E0DE" }}>Month 1 projected range</div>
+          <div style={{ fontSize:12, fontWeight:700, color:"#111", padding:"7px 12px", background:"#F7F7F6", borderTop:"0.5px solid #E0E0DE", textAlign:"right", gridColumn:"span 2" }}>{projs[0].range.label}</div>
+        </div>
+      </div>
+
+      {sep}
+
+      {/* ── CALIBRATION ── */}
+      <SectionLabel>Calibration reference — real VMPN launches</SectionLabel>
+      <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:6 }}>
+        {REFERENCE_SHOWS.map(s => (
+          <div key={s.name} style={{ background:"#F7F7F6", borderRadius:8, padding:"9px 11px" }}>
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"baseline", marginBottom:3 }}>
+              <span style={{ fontSize:12, fontWeight:600, color:"#111" }}>{s.name}</span>
+              <span style={{ fontSize:12, fontWeight:700, color:"#378ADD", marginLeft:8, whiteSpace:"nowrap" }}>{s.actual}</span>
+            </div>
+            <div style={{ fontSize:11, color:"#888", lineHeight:1.4 }}>{s.note}</div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ marginTop:16, fontSize:11, color:"#999", lineHeight:1.7 }}>
+        Calibrated against 10 real VMPN launches. Volume adds from social reach × conversion rate, then newsiness × network fit × search × guest multipliers applied. IG: 0.25% audio / 0.5% video. TikTok: 0.1% audio / 0.2% video. YT video: 20%. Prior podcast audience weighted highest. Search interest: trends.google.com vs. Kara Swisher = 100.
+      </div>
+    </div>
+  );
+}
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(React.createElement(App));
+</script>
+</body>
+</html>
